@@ -112,10 +112,13 @@ function isArrayBufferLike(audio: unknown): audio is { arrayBuffer: () => Promis
 }
 
 async function toBuffer(audio: unknown): Promise<Buffer> {
-  if (Buffer.isBuffer(audio)) return audio;
-  if (audio instanceof Uint8Array) return Buffer.from(audio);
+  if (Buffer.isBuffer(audio)) return audio as Buffer;
+  if (audio instanceof Uint8Array) return Buffer.from(audio as Uint8Array);
   if (audio instanceof ArrayBuffer) return Buffer.from(audio);
-  if (isArrayBufferLike(audio)) return Buffer.from(await audio.arrayBuffer());
+  if (isArrayBufferLike(audio)) {
+    const ab: ArrayBuffer = await audio.arrayBuffer();
+    return Buffer.from(ab);
+  }
   if (typeof audio === 'string') return Buffer.from(audio, 'base64');
   throw new Error('无法识别 edge-tts-universal 返回的音频格式');
 }
