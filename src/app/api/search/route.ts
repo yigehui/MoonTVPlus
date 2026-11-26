@@ -274,7 +274,11 @@ export async function GET(request: NextRequest) {
             },
           });
           return collected;
-        })()
+        })().catch((error) => {
+          // 桥接失败不能拖垮整次搜索：Promise.all 里任何一个 reject 都会让整个请求 500
+          console.warn('[Search] TVBox 桥接搜索失败:', error);
+          return [];
+        })
       : Promise.resolve([]);
 
   try {
@@ -302,6 +306,12 @@ export async function GET(request: NextRequest) {
     const bridgeResultsFlat = bridgeResults.filter(Array.isArray).flat();
 
     let flattenedResults = [...openlistResults, ...embyResults, ...apiResultsFlat, ...scriptResultsFlat, ...bridgeResultsFlat];
+
+    // 个别源可能返回 null / 非对象条目，后面 map/sort 取属性会直接抛错导致整个请求 500
+    flattenedResults = flattenedResults.filter(
+      (result): result is (typeof flattenedResults)[number] =>
+        !!result && typeof result === 'object'
+    );
 
     flattenedResults = flattenedResults.map((result) => ({
       ...result,
@@ -342,6 +352,12 @@ export async function GET(request: NextRequest) {
     );
   } catch (error) {
     console.error('[Search] 搜索结果处理失败:', error);
-    return NextResponse.json({ error: '搜索失败' }, { status: 500 });
+    return NextResponse.json(
+      {
+        error: '搜索失败',
+        message: error instanceof Error ? error.message : String(error),
+      },
+      { status: 500 }
+    );
   }
 }
