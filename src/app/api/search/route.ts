@@ -21,11 +21,40 @@ import { yellowWords } from '@/lib/yellow';
 
 export const runtime = 'nodejs';
 
+/** 记录执行到哪一步，未捕获异常时能直接看出是哪个依赖挂了 */
+type SearchStage = { stage: string };
+
+async function retryOnce<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (first) {
+    // D1 偶发瞬时错误，重试一次基本就能过
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return fn();
+  }
+}
+
 export async function GET(request: NextRequest) {
+  const ctx: SearchStage = { stage: 'init' };
+  try {
+    return await handleSearch(request, ctx);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[Search] 未捕获异常 @${ctx.stage}:`, error);
+    return NextResponse.json(
+      { error: '搜索失败', stage: ctx.stage, message },
+      { status: 500 }
+    );
+  }
+}
+
+async function handleSearch(request: NextRequest, ctx: SearchStage) {
   const authInfo = getAuthInfoFromCookie(request);
   if (!authInfo || !authInfo.username) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
+  // 收窄成常量：闭包里引用 authInfo.username 会丢掉非空收窄
+  const username = authInfo.username;
 
   const { searchParams } = new URL(request.url);
   const query = searchParams.get('q');
@@ -47,14 +76,21 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const config = await getConfig();
+  ctx.stage = 'config';
+  const config = await retryOnce(() => getConfig());
+  ctx.stage = 'apiSites';
   const apiSites = privateOnly
     ? []
-    : await getAvailableApiSites(authInfo.username, specialOnly);
-  const [hasOpenListPermission, hasEmbyPermission] = await Promise.all([
-    hasFeaturePermission(authInfo.username, 'private_library'),
-    hasFeaturePermission(authInfo.username, 'emby'),
-  ]);
+    : await retryOnce(() =>
+        getAvailableApiSites(username, specialOnly)
+      );
+  ctx.stage = 'permissions';
+  const [hasOpenListPermission, hasEmbyPermission] = await retryOnce(() =>
+    Promise.all([
+      hasFeaturePermission(username, 'private_library'),
+      hasFeaturePermission(username, 'emby'),
+    ])
+  );
   // 特殊源入口（/under）只搜影视源：私人影库（OpenList/Emby）不参与搜索。
   // 否则 0 个特殊源时也会去搜私人影库，既串味又要白等 20s 超时。
   const canAccessOpenList = hasOpenListPermission && !specialOnly;
@@ -76,15 +112,17 @@ export async function GET(request: NextRequest) {
   );
 
   // 获取所有启用的 Emby 源
+  ctx.stage = 'emby';
   const { embyManager } = await import('@/lib/emby-manager');
-  const embySourcesMap = await embyManager.getAllClients();
+  const embySourcesMap = await retryOnce(() => embyManager.getAllClients());
   const embySources = canAccessEmby ? Array.from(embySourcesMap.values()) : [];
 
   console.log('[Search] Emby sources count:', embySources.length);
   console.log('[Search] Emby sources:', embySources.map(s => ({ key: s.config.key, name: s.config.name })));
 
   // 获取代理 token（用于图片代理）
-  const proxyToken = await getProxyToken(request);
+  ctx.stage = 'proxyToken';
+  const proxyToken = await retryOnce(() => getProxyToken(request));
 
   // 为每个 Emby 源创建搜索 Promise（全部并发，无限制）
   const embyPromises = embySources.map(({ client, config: embyConfig }) =>
@@ -202,7 +240,10 @@ export async function GET(request: NextRequest) {
     })
   );
 
-  const scriptSummaries = privateOnly ? [] : await listEnabledSourceScripts();
+  ctx.stage = 'scripts';
+  const scriptSummaries = privateOnly
+    ? []
+    : await retryOnce(() => listEnabledSourceScripts());
   const scriptPromises = scriptSummaries.map((script) =>
     Promise.race([
       (async () => {
@@ -255,7 +296,7 @@ export async function GET(request: NextRequest) {
   // 桥接不可达时静默降级为空结果。
   const bridgeSites = privateOnly
     ? []
-    : await resolveTVBoxBridgeSites(authInfo.username, specialOnly).catch(
+    : await resolveTVBoxBridgeSites(username, specialOnly).catch(
         (error) => {
           console.warn('[Search] 获取 TVBox 桥接站点失败:', error);
           return [];
@@ -281,6 +322,7 @@ export async function GET(request: NextRequest) {
         })
       : Promise.resolve([]);
 
+  ctx.stage = 'fanout';
   try {
     const allResults = await Promise.all([
       openlistPromise,
@@ -290,6 +332,7 @@ export async function GET(request: NextRequest) {
       bridgePromise,
     ]);
 
+    ctx.stage = 'process';
     // 分离结果：第一个是 openlist，接下来是 emby 结果，最后是 api / 脚本 / tvbox 结果
     // 添加安全检查，确保即使某个结果处理出错也不影响其他结果
     const openlistResults = Array.isArray(allResults[0]) ? allResults[0] : [];
@@ -332,6 +375,7 @@ export async function GET(request: NextRequest) {
       return weightB - weightA;
     });
 
+    ctx.stage = 'cacheTime';
     const cacheTime = await getCacheTime();
 
     if (flattenedResults.length === 0) {
